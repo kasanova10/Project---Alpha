@@ -2,28 +2,91 @@ name: Project Alpha
 
 on:
   workflow_dispatch:
+    inputs:
+      initialize:
+        description: 'Start a new ledger ONLY if no previous ledger exists'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 */2 * * *'
 
 permissions:
   contents: read
+  actions: read
+
+concurrency:
+  group: alpha-paper-ledger
+  cancel-in-progress: false
 
 jobs:
   research:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-
+    timeout-minutes: 5
     steps:
       - name: Load Project Alpha
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
           persist-credentials: false
 
       - name: Run safety tests
         run: python3 -m unittest -v
 
-      - name: Scan live markets
+      - name: Restore paper ledger
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INIT: ${{ inputs.initialize }}
         run: |
-          for i in 1 2 3 4 5
-          do
+          mkdir -p live_output
+          previous=$(gh run list --workflow alpha.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+          count=0
+          if [ -n "$previous" ]; then
+            count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$previous/artifacts" --jq '[.artifacts[] | select(.name == "alpha-state")] | length')
+          fi
+          if [ "$count" -gt 0 ]; then
+            gh run download "$previous" --name alpha-state --dir live_output
+            test -s live_output/alpha.sqlite
+          elif [ "$INIT" = true ]; then
+            echo 'Explicit initialization of paper ledger'
+          else
+            echo 'No saved ledger. Initialize manually only for a new experiment.'
+            exit 1
+          fi
+
+      - name: Scan and paper trade
+        run: |
+          export ALPHA_STARTED=$(date +%s)
+          for i in 1 2 3 4; do
             python3 alpha.py --once
-            if [ "$i" -lt 5 ]; then sleep 60; fi
+            if [ "$i" -lt 4 ]; then sleep 60; fi
           done
+          python3 - <<'PY'
+          import os, sqlite3
+          from pathlib import Path
+          db = sqlite3.connect('live_output/alpha.sqlite')
+          assert db.execute('PRAGMA quick_check').fetchone()[0] == 'ok'
+          scans, observations, errors = db.execute(
+              "SELECT COUNT(*), COALESCE(SUM(observed),0), COALESCE(SUM(error <> ''),0) FROM scans WHERE ts >= ?",
+              (int(os.environ['ALPHA_STARTED']),)).fetchone()
+          if scans != 4 or observations == 0:
+              raise SystemExit('Incomplete scans or no live observations; previous ledger retained')
+          closed, pnl, wins = db.execute("SELECT COUNT(*), COALESCE(SUM(pnl),0), COALESCE(SUM(pnl>0),0) FROM trades WHERE status='closed'").fetchone()
+          opened = db.execute("SELECT COUNT(*) FROM trades WHERE status='open'").fetchone()[0]
+          pending = db.execute("SELECT COUNT(*) FROM trades WHERE status='pending'").fetchone()[0]
+          unpriced = db.execute("SELECT COUNT(*) FROM trades WHERE status='unpriced'").fetchone()[0]
+          total = db.execute('SELECT COUNT(*) FROM scans').fetchone()[0]
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'# Project Alpha — paper trading only\n\nScans this run: {scans} | Observations: {observations} | Feed error scans: {errors}\n\nLifetime scans: {total}\n\nClosed trades: {closed} | Wins: {wins} | Open: {opened} | Pending: {pending} | Unpriced: {unpriced}\n\nRealised virtual P&L: ${pnl:.2f} (excludes open exposure). No real money. Simulated fills, not executable quotes.\n')
+          if sum(Path('live_output', n).stat().st_size for n in ('alpha.sqlite','dashboard.html')) > 5_000_000:
+              raise SystemExit('Storage cap reached; preserve and review previous ledger before continuing')
+          PY
+
+      - name: Save paper ledger and dashboard
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: alpha-state
+          path: |
+            live_output/alpha.sqlite
+            live_output/dashboard.html
+          retention-days: 3
+          if-no-files-found: error
