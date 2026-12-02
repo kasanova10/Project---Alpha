@@ -1,0 +1,29 @@
+name: Project Alpha
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  research:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Load Project Alpha
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Run safety tests
+        run: python3 -m unittest -v
+
+      - name: Scan live markets
+        run: |
+          for i in 1 2 3 4 5
+          do
+            python3 alpha.py --once
+            if [ "$i" -lt 5 ]; then sleep 60; fi
+          done
