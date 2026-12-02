@@ -7,7 +7,7 @@ on:
         description: 'Start a new ledger ONLY if no previous ledger exists'
         type: boolean
         default: false
-    schedule:
+  schedule:
     - cron: '7,27,47 * * * *'
 
 permissions:
